@@ -59,8 +59,10 @@ class SessionRepository(
 ) {
     companion object {
         private const val TAG = "SessionRepo"
-        private val ISO_FORMAT = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
+        private val ISO_FORMAT = ThreadLocal.withInitial {
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
         }
     }
 
@@ -312,6 +314,10 @@ class SessionRepository(
         // The finalized recording of a [DatasetType.requiresVideo] tree. Read from the capture
         // draft, never from the staging directory: staging is deleted by the caller on every exit.
         videoSource: File? = null,
+        // Capture-only video trees immediately follow commit with finalizeCaptureOnlyTree (r1),
+        // so callers can skip launching a redundant r0 mirror worker while still persisting the
+        // durable r0 PENDING row in Room for crash recovery.
+        enqueueInitialMirror: Boolean = true,
     ): String {
         ArtifactIdentityPolicy.treeNameError(treeName)?.let {
             throw IllegalArgumentException("Invalid tree name: $it")
@@ -428,7 +434,11 @@ class SessionRepository(
             sideIndices = sides.map { it.sideIndex },
             requiredDepthSides = requiredDepthSides,
         )
-        if (requiresVideo) storage.publishVideo(requireNotNull(videoSource), treeName)
+        val publishedVideo = if (requiresVideo) {
+            storage.publishVideo(requireNotNull(videoSource), treeName)
+        } else {
+            null
+        }
 
         // WS-12/WS-13: resolve the provenance that will be frozen into BOTH the sidecar and the
         // Room row, so the two can never disagree.
@@ -460,7 +470,7 @@ class SessionRepository(
             operatorName = committedOperator,
             captureDate = captureDate,
             atMillis = capturedAtMillis,
-            video = if (requiresVideo) videoArtifactJson(treeName) else null,
+            video = if (requiresVideo) videoArtifactJson(treeName, publishedVideo) else null,
         ).toString(2)
         storage.writeText(storage.metadataFile(treeName), metaJson)
         writeLocalArtifacts(
@@ -555,8 +565,10 @@ class SessionRepository(
         }
         // The queue row was committed atomically with the tree. Only the worker launch is
         // best-effort; restart reconciliation will pick up PENDING if the process dies here.
-        initialMirror?.let { queued ->
-            mirrorWorkScheduler.enqueue { runInitialMirrorJob(queued, sides, metaJson) }
+        if (enqueueInitialMirror) {
+            initialMirror?.let { queued ->
+                mirrorWorkScheduler.enqueue { runMirrorJob(queued) }
+            }
         }
 
         treeKey
@@ -668,7 +680,7 @@ class SessionRepository(
         atMillis: Long = System.currentTimeMillis(),
         video: JSONObject? = null,
     ): JSONObject {
-        val ts = ISO_FORMAT.format(Date(atMillis))
+        val ts = ISO_FORMAT.get()!!.format(Date(atMillis))
         return JSONObject().apply {
             put("artifactSchemaVersion", 1)
             put("name", treeName)
@@ -702,8 +714,18 @@ class SessionRepository(
         }
     }
 
-    /** The `artifacts.video` record, derived from the canonical file. Null when there is none. */
-    private fun videoArtifactJson(treeName: String): JSONObject? {
+    /** The `artifacts.video` record, derived from the canonical file or its publish-time digest. */
+    private fun videoArtifactJson(
+        treeName: String,
+        precomputed: AndroidStorageManager.PublishedVideoDigest? = null,
+    ): JSONObject? {
+        if (precomputed != null) {
+            return JSONObject().apply {
+                put("filename", precomputed.filename)
+                put("sizeBytes", precomputed.sizeBytes)
+                put("sha256", precomputed.sha256)
+            }
+        }
         val file = storage.videoFile(treeName)
         if (!file.isFile) return null
         return JSONObject().apply {
@@ -1015,10 +1037,13 @@ class SessionRepository(
             val raw = storage.depthRawFile(session.treeName, side.sideIndex)
             val json = storage.depthJsonFile(session.treeName, side.sideIndex)
             val hasAnyDepth = raw.exists() || json.exists()
-            val hasValidDepth = storage.hasValidDepthPair(session.treeName, side.sideIndex)
-            val hasVerifiedDepthBinding =
-                hasValidDepth &&
-                    storage.depthMetadataHasContentBindings(session.treeName, side.sideIndex)
+            val depthPair = if (hasAnyDepth) {
+                storage.inspectDepthPair(session.treeName, side.sideIndex, knownRgbSha256 = actualRgbSha256)
+            } else {
+                null
+            }
+            val hasValidDepth = depthPair != null
+            val hasVerifiedDepthBinding = depthPair?.hasContentBindings == true
             val decision = CaptureIntegrityPolicy.evaluate(
                 storedOrigin = side.captureOrigin,
                 declaredDepthRequired = side.depthRequired,
@@ -1051,11 +1076,8 @@ class SessionRepository(
         val startedNanos = System.nanoTime()
         val sidesWithoutDepth = ArrayList<Int>()
         return runCatching {
-        fun remoteMatches(path: String, expectedSha256: String): Boolean {
-            val bytes = saf.readBytes(safTreeUri, path) ?: return false
-            return DepthArtifactContract.sha256Hex(bytes)
-                .equals(expectedSha256, ignoreCase = true)
-        }
+        fun remoteMatches(path: String, expectedSha256: String): Boolean =
+            saf.sha256Hex(safTreeUri, path)?.equals(expectedSha256, ignoreCase = true) == true
 
         for (side in session.sides) {
             val stem = "${session.treeName}_${side.sideIndex + 1}"
@@ -1079,13 +1101,16 @@ class SessionRepository(
                 return false
             }
 
-            val localRaw = storage.depthRawFile(session.treeName, side.sideIndex)
-            val localDepthJson = storage.depthJsonFile(session.treeName, side.sideIndex)
-            if (storage.hasValidDepthPair(session.treeName, side.sideIndex)) {
+            val depthPair = storage.inspectDepthPair(
+                session.treeName,
+                side.sideIndex,
+                knownRgbSha256 = side.rgbSha256.takeIf { it.isNotBlank() },
+            )
+            if (depthPair != null) {
                 val (remoteRaw, remoteDepthJson) =
                     ArtifactIdentityPolicy.remoteDepthPaths(session.treeName, listOf(side.sideIndex))
-                if (!remoteMatches(remoteRaw, DepthArtifactContract.sha256Hex(localRaw)) ||
-                    !remoteMatches(remoteDepthJson, DepthArtifactContract.sha256Hex(localDepthJson))
+                if (!remoteMatches(remoteRaw, depthPair.rawSha256) ||
+                    !remoteMatches(remoteDepthJson, depthPair.jsonSha256)
                 ) {
                     return false
                 }
@@ -1164,14 +1189,18 @@ class SessionRepository(
             }.getOrDefault(false)
             packageFilesOk = packageFilesOk && annotLogOk
             if (side.imageUri != null) {
-                // A manual-ID re-shoot deliberately reuses the name, so addTree forces overwrite.
+                // A manual-ID re-shoot deliberately reuses the name, so r0 forces overwrite. On r1+
+                // revisions, verify remote content digest before skipping an already-present JPEG so
+                // corrupt or re-shot files are still overwritten while unchanged media avoids re-upload.
                 val mirrorPath = "dataset/images/field/${treeName}_${side.sideIndex + 1}.jpg"
                 val shouldWriteImage = if (forceMediaOverwrite) {
                     true
                 } else {
                     when (saf.exists(safTreeUri, mirrorPath)) {
                         SafPathState.Absent -> true
-                        SafPathState.Present -> false
+                        SafPathState.Present -> side.rgbSha256.isBlank() ||
+                            saf.sha256Hex(safTreeUri, mirrorPath)
+                                ?.equals(side.rgbSha256, ignoreCase = true) != true
                         is SafPathState.Inaccessible -> {
                             packageFilesOk = false
                             false
@@ -1203,7 +1232,12 @@ class SessionRepository(
             val depthMeta = storage.depthJsonFile(treeName, side.sideIndex)
             val (rawPath, metaPath) =
                 ArtifactIdentityPolicy.remoteDepthPaths(treeName, listOf(side.sideIndex))
-            if (storage.hasValidDepthPair(treeName, side.sideIndex)) {
+            val depthPair = storage.inspectDepthPair(
+                treeName,
+                side.sideIndex,
+                knownRgbSha256 = side.rgbSha256.takeIf { it.isNotBlank() },
+            )
+            if (depthPair != null) {
                 val needsWrite = if (forceMediaOverwrite) {
                     true
                 } else {
@@ -1212,8 +1246,11 @@ class SessionRepository(
                     if (rawState is SafPathState.Inaccessible || metaState is SafPathState.Inaccessible) {
                         packageFilesOk = false
                         false
+                    } else if (rawState == SafPathState.Absent || metaState == SafPathState.Absent) {
+                        true
                     } else {
-                        rawState == SafPathState.Absent || metaState == SafPathState.Absent
+                        saf.sha256Hex(safTreeUri, rawPath)?.equals(depthPair.rawSha256, ignoreCase = true) != true ||
+                            saf.sha256Hex(safTreeUri, metaPath)?.equals(depthPair.jsonSha256, ignoreCase = true) != true
                     }
                 }
                 if (needsWrite) {
@@ -1450,23 +1487,28 @@ class SessionRepository(
         val valid = rows.mapNotNull { row ->
             val image = File(row.imagePath)
             val imageOwned = image.canonicalPath.startsWith(ownedRoot)
-            val imageOk = imageOwned && image.isFile && image.length() > 0L && runCatching {
-                DepthArtifactContract.sha256Hex(image).equals(row.imageSha256, ignoreCase = true)
-            }.getOrDefault(false)
+            val actualImageSha = if (imageOwned && image.isFile && image.length() > 0L) {
+                runCatching { DepthArtifactContract.sha256Hex(image) }.getOrNull()
+            } else {
+                null
+            }
+            val imageOk = actualImageSha != null && actualImageSha.equals(row.imageSha256, ignoreCase = true)
             val raw = row.depthRawPath?.let(::File)
             val json = row.depthJsonPath?.let(::File)
             val depthOwned = (raw == null || raw.canonicalPath.startsWith(ownedRoot)) &&
                 (json == null || json.canonicalPath.startsWith(ownedRoot))
             val depthExpected = raw != null || json != null
             val depthOk = if (!depthExpected) true else depthOwned && raw?.isFile == true && json?.isFile == true &&
-                row.depthRawSha256 != null && row.depthJsonSha256 != null &&
+                row.depthRawSha256 != null && row.depthJsonSha256 != null && actualImageSha != null &&
                 runCatching {
-                    DepthArtifactContract.sha256Hex(raw).equals(row.depthRawSha256, ignoreCase = true) &&
-                        DepthArtifactContract.sha256Hex(json).equals(row.depthJsonSha256, ignoreCase = true) &&
+                    val actualRawSha = DepthArtifactContract.sha256Hex(raw)
+                    val jsonBytes = json.readBytes()
+                    actualRawSha.equals(row.depthRawSha256, ignoreCase = true) &&
+                        DepthArtifactContract.sha256Hex(jsonBytes).equals(row.depthJsonSha256, ignoreCase = true) &&
                         DepthArtifactContract.validationError(
-                            raw.length(), json.readText(),
-                            actualRawSha256 = DepthArtifactContract.sha256Hex(raw),
-                            actualRgbSha256 = DepthArtifactContract.sha256Hex(image),
+                            raw.length(), jsonBytes.toString(Charsets.UTF_8),
+                            actualRawSha256 = actualRawSha,
+                            actualRgbSha256 = actualImageSha,
                         ) == null
                 }.getOrDefault(false)
             if (!imageOk || !depthOk) {
@@ -1854,53 +1896,6 @@ class SessionRepository(
         }
     }
 
-    private suspend fun runInitialMirrorJob(
-        requested: MirrorStatusEntity,
-        sides: List<TreeSide>,
-        metadataText: String,
-    ) {
-        val uri = requested.remoteUri?.let(Uri::parse) ?: return
-        // A durable delete tombstone wins over every queued mirror request for this tree.
-        if (deletionBlocksMirror(requested.treeKey)) return
-        // CAS before I/O: an r0 worker that lost to an annotation revision must not touch SAF.
-        if (!markMirrorAttempting(requested)) return
-        if (deletionBlocksMirror(requested.treeKey)) return
-        try {
-            val tree = treeDao.getByKey(requested.treeKey)
-                ?: throw IllegalStateException("Mirror tree no longer exists")
-            val session = loadActiveSession(requested.treeKey)
-                ?: throw IllegalStateException("Mirror session is unavailable")
-            check(ensureRemoteReservation(tree, session, uri)) {
-                "Remote tree path is owned by another capture"
-            }
-            check(
-                mirrorSafArtifacts(
-                    requested.treeName,
-                    sides,
-                    uri,
-                    forceMediaOverwrite = true,
-                    datasetType = session.datasetType,
-                ),
-            ) {
-                "Initial package mirror incomplete"
-            }
-            check(saf.writeText(uri, "dataset/metadata/${requested.treeName}.json", metadataText)) {
-                "SAF metadata write failed"
-            }
-            // Capture commit intentionally has no Output JSON/manifest yet. Keep the queue PENDING;
-            // strict resume must not treat this partial package as a verified backup. The first
-            // annotation revision replaces this row with a revision-aware request.
-            if (storage.outputJsonFile(requested.treeName).isFile && storage.manifestFile(requested.treeName).isFile) {
-                // The annotation save transaction should already have replaced r0 with r1. Leave
-                // this stale worker pending rather than claiming a revision it cannot verify.
-                return
-            }
-        } catch (error: Throwable) {
-            markMirrorFailed(requested, error)
-            Log.w(TAG, "Initial SAF mirror failed for ${requested.treeName}", error)
-        }
-    }
-
     private suspend fun runMirrorJob(requested: MirrorStatusEntity) {
         if (deletionBlocksMirror(requested.treeKey)) return
         val uri = requested.remoteUri?.let(Uri::parse) ?: return
@@ -1911,22 +1906,24 @@ class SessionRepository(
         val metadata = storage.readText(storage.metadataFile(session.treeName))
         if (requested.requestedRevision == 0L) {
             try {
-                check(ensureRemoteReservation(tree, session, uri)) {
-                    "Remote tree path is owned by another capture"
-                }
-                check(
-                    mirrorSafArtifacts(
-                        session.treeName,
-                        session.sides,
-                        uri,
-                        forceMediaOverwrite = true,
-                        datasetType = session.datasetType,
-                    ),
-                ) {
-                    "Initial package mirror incomplete"
-                }
-                check(metadata != null && saf.writeText(uri, "dataset/metadata/${session.treeName}.json", metadata)) {
-                    "SAF metadata write failed"
+                saf.withMirrorBatch(uri) {
+                    check(ensureRemoteReservation(tree, session, uri)) {
+                        "Remote tree path is owned by another capture"
+                    }
+                    check(
+                        mirrorSafArtifacts(
+                            session.treeName,
+                            session.sides,
+                            uri,
+                            forceMediaOverwrite = true,
+                            datasetType = session.datasetType,
+                        ),
+                    ) {
+                        "Initial package mirror incomplete"
+                    }
+                    check(metadata != null && saf.writeText(uri, "dataset/metadata/${session.treeName}.json", metadata)) {
+                        "SAF metadata write failed"
+                    }
                 }
                 // r0 is a capture-only queue item. It remains pending until saveOutputJson creates
                 // a complete revision with Output JSON and manifest.
@@ -1944,38 +1941,40 @@ class SessionRepository(
         val output = storage.readText(storage.outputJsonFile(session.treeName))
         val manifest = storage.readText(storage.manifestFile(session.treeName))
         try {
-            check(ensureRemoteReservation(tree, session, uri)) {
-                "Remote tree path is owned by another capture"
-            }
-            check(output != null && manifest != null && metadata != null) { "Local revision artifacts are incomplete" }
-            check(DepthArtifactContract.sha256Hex(manifest.toByteArray(Charsets.UTF_8)).equals(requested.requestedHash, ignoreCase = true)) {
-                "Local manifest revision does not match queued SAF revision"
-            }
-            val remoteManifest = "dataset/manifests/${session.treeName}.json"
-            check(
-                when (saf.exists(uri, remoteManifest, forceRefresh = true)) {
-                    SafPathState.Absent -> true
-                    is SafPathState.Inaccessible -> false
-                    SafPathState.Present ->
-                        saf.deletePath(uri, remoteManifest) &&
-                            saf.exists(uri, remoteManifest, forceRefresh = true) == SafPathState.Absent
+            saf.withMirrorBatch(uri) {
+                check(ensureRemoteReservation(tree, session, uri)) {
+                    "Remote tree path is owned by another capture"
                 }
-            ) { "Could not invalidate remote manifest" }
-            check(
-                mirrorSafArtifacts(
-                    session.treeName,
-                    session.sides,
-                    uri,
-                    forceMediaOverwrite = true,
-                    datasetType = session.datasetType,
-                ),
-            ) {
-                "SAF package mirror incomplete"
+                check(output != null && manifest != null && metadata != null) { "Local revision artifacts are incomplete" }
+                check(DepthArtifactContract.sha256Hex(manifest.toByteArray(Charsets.UTF_8)).equals(requested.requestedHash, ignoreCase = true)) {
+                    "Local manifest revision does not match queued SAF revision"
+                }
+                val remoteManifest = "dataset/manifests/${session.treeName}.json"
+                check(
+                    when (saf.exists(uri, remoteManifest, forceRefresh = true)) {
+                        SafPathState.Absent -> true
+                        is SafPathState.Inaccessible -> false
+                        SafPathState.Present ->
+                            saf.deletePath(uri, remoteManifest) &&
+                                saf.exists(uri, remoteManifest, forceRefresh = true) == SafPathState.Absent
+                    }
+                ) { "Could not invalidate remote manifest" }
+                check(
+                    mirrorSafArtifacts(
+                        session.treeName,
+                        session.sides,
+                        uri,
+                        forceMediaOverwrite = false,
+                        datasetType = session.datasetType,
+                    ),
+                ) {
+                    "SAF package mirror incomplete"
+                }
+                check(saf.writeText(uri, "dataset/metadata/${session.treeName}.json", metadata)) { "SAF metadata write failed" }
+                check(saf.writeText(uri, "Output JSON/${session.treeName}.json", output)) { "SAF Output JSON write failed" }
+                check(saf.writeText(uri, "dataset/manifests/${session.treeName}.json", manifest)) { "SAF manifest write failed" }
+                check(verifySafPackageReadBack(session, uri, output, manifest, metadata)) { "SAF read-back verification failed" }
             }
-            check(saf.writeText(uri, "dataset/metadata/${session.treeName}.json", metadata)) { "SAF metadata write failed" }
-            check(saf.writeText(uri, "Output JSON/${session.treeName}.json", output)) { "SAF Output JSON write failed" }
-            check(saf.writeText(uri, "dataset/manifests/${session.treeName}.json", manifest)) { "SAF manifest write failed" }
-            check(verifySafPackageReadBack(session, uri, output, manifest, metadata)) { "SAF read-back verification failed" }
             // Conditional completion is the final stale-worker guard. If a newer revision replaced
             // the request while SAF I/O was running, this update affects zero rows and is ignored.
             markMirrorVerified(requested, requested.requestedRevision)

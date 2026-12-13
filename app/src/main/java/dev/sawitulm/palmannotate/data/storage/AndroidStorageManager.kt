@@ -6,6 +6,7 @@ import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
@@ -405,14 +406,29 @@ class AndroidStorageManager(private val context: Context) {
     fun videoFile(treeName: String): File = File(videoDir, "$treeName.mp4")
 
     /**
-     * Copy a draft recording to its canonical path. A copy, not a move: the draft stays intact
-     * until the Room commit succeeds, so a failed commit never costs the operator the recording.
+     * Copy a draft recording to its canonical path and return `(sizeBytes, sha256Hex)` in one
+     * streamed pass, avoiding a second full-file read of hundreds of MB just to compute the sidecar
+     * digest. A copy, not a move: the draft stays intact until the Room commit succeeds.
      */
     @Throws(IOException::class)
-    fun publishVideo(source: File, treeName: String) {
+    fun publishVideo(source: File, treeName: String): PublishedVideoDigest {
         if (!source.isFile || source.length() <= 0L) throw IOException("Video recording is missing")
-        copyFileSynced(source, videoFile(treeName))
+        val target = videoFile(treeName)
+        val (sizeBytes, sha256) = copyFileSyncedWithSha256(source, target)
+        return PublishedVideoDigest(filename = target.name, sizeBytes = sizeBytes, sha256 = sha256)
     }
+
+    data class PublishedVideoDigest(
+        val filename: String,
+        val sizeBytes: Long,
+        val sha256: String,
+    )
+
+    internal data class ValidatedDepthPair(
+        val rawSha256: String,
+        val jsonSha256: String,
+        val hasContentBindings: Boolean,
+    )
 
     fun deleteCaptureStaging(stagingDir: File): Boolean {
         val root = captureStagingRoot.canonicalFile
@@ -496,7 +512,7 @@ class AndroidStorageManager(private val context: Context) {
                 rawFile.length(),
                 jsonFile.readText(),
                 actualRawSha256 = DepthArtifactContract.sha256Hex(rawFile),
-                actualRgbSha256 = if (image.isFile) DepthArtifactContract.sha256Hex(image) else null,
+                actualRgbSha256 = rgbSha256,
             )?.let {
                 throw IOException("Published depth pair failed validation: $it")
             }
@@ -519,22 +535,53 @@ class AndroidStorageManager(private val context: Context) {
     }
 
     /** True only when both files exist and their decoder contract is internally consistent. */
-    fun hasValidDepthPair(treeName: String, sideIndex: Int): Boolean {
+    fun hasValidDepthPair(
+        treeName: String,
+        sideIndex: Int,
+        knownRgbSha256: String? = null,
+    ): Boolean = inspectDepthPair(treeName, sideIndex, knownRgbSha256) != null
+
+    /**
+     * Validate a depth pair once and return its raw/JSON SHA-256 digests and binding status.
+     * Pass [knownRgbSha256] when the caller has already hashed the canonical RGB file to avoid
+     * hashing multi-MB images a second time.
+     */
+    internal fun inspectDepthPair(
+        treeName: String,
+        sideIndex: Int,
+        knownRgbSha256: String? = null,
+    ): ValidatedDepthPair? {
         val raw = depthRawFile(treeName, sideIndex)
         val json = depthJsonFile(treeName, sideIndex)
-        if (!raw.isFile || !json.isFile) return false
-        val metadata = readText(json) ?: return false
+        if (!raw.isFile || !json.isFile) return null
+        val jsonBytes = try {
+            json.readBytes()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read ${json.path}", e)
+            return null
+        }
+        val metadata = jsonBytes.toString(Charsets.UTF_8)
         val image = imageFile(treeName, sideIndex)
         return try {
-            DepthArtifactContract.validationError(
-                raw.length(),
-                metadata,
-                actualRawSha256 = DepthArtifactContract.sha256Hex(raw),
-                actualRgbSha256 = if (image.isFile) DepthArtifactContract.sha256Hex(image) else null,
-            ) == null
+            val rawSha = DepthArtifactContract.sha256Hex(raw)
+            val rgbSha = knownRgbSha256 ?: if (image.isFile) DepthArtifactContract.sha256Hex(image) else null
+            if (DepthArtifactContract.validationError(
+                    raw.length(),
+                    metadata,
+                    actualRawSha256 = rawSha,
+                    actualRgbSha256 = rgbSha,
+                ) != null
+            ) {
+                return null
+            }
+            ValidatedDepthPair(
+                rawSha256 = rawSha,
+                jsonSha256 = DepthArtifactContract.sha256Hex(jsonBytes),
+                hasContentBindings = DepthArtifactContract.hasContentBindings(metadata),
+            )
         } catch (e: Exception) {
             Log.w(TAG, "Failed to checksum depth pair for ${treeName}_${sideIndex + 1}", e)
-            false
+            null
         }
     }
 
@@ -619,11 +666,13 @@ class AndroidStorageManager(private val context: Context) {
      */
     @Throws(IOException::class)
     fun clearUncommittedTreeArtifacts(treeName: String) {
+        val prefix = "${treeName}_"
         val sidePattern = Regex("^${Regex.escape(treeName)}_[0-9]+\\.[A-Za-z0-9]+$")
         val sideDirs = listOf(imagesDir, labelsDir, depthDir, annotLogDir, outputTxtDir)
         val targets = ArrayList<File>()
         for (dir in sideDirs) {
-            dir.listFiles()?.filterTo(targets) { it.isFile && sidePattern.matches(it.name) }
+            dir.listFiles { _, name -> name.startsWith(prefix) && sidePattern.matches(name) }
+                ?.filterTo(targets) { it.isFile }
         }
         targets.add(metadataFile(treeName))
         targets.add(manifestFile(treeName))
@@ -666,25 +715,55 @@ class AndroidStorageManager(private val context: Context) {
  */
 @Throws(IOException::class)
 internal fun copyFileSynced(source: File, target: File) {
+    copyFileSyncedWithSha256(source, target)
+}
+
+/**
+ * Single-pass streamed copy + SHA-256 digest: avoids re-reading a multi-hundred-MB video file
+ * just to populate `artifacts.video.sha256`.
+ */
+@Throws(IOException::class)
+internal fun copyFileSyncedWithSha256(source: File, target: File): Pair<Long, String> {
     val parent = target.parentFile
     if (parent != null && !parent.exists() && !parent.mkdirs()) {
         throw IOException("Cannot create directory: ${parent.path}")
     }
     val temp = File(parent, "${target.name}.tmp")
+    val expectedSize = source.length()
+    val digest = MessageDigest.getInstance("SHA-256")
+    var copiedBytes = 0L
     try {
         temp.delete()
         source.inputStream().use { input ->
             FileOutputStream(temp, false).use { out ->
-                input.copyTo(out, 64 * 1024)
+                val buffer = ByteArray(128 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read > 0) {
+                        out.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                        copiedBytes += read
+                    }
+                }
                 out.flush()
                 out.fd.sync()
             }
         }
-        if (temp.length() != source.length()) {
-            throw IOException("Short write for ${target.name}: ${temp.length()} != ${source.length()}")
+        if (temp.length() != expectedSize || copiedBytes != expectedSize) {
+            throw IOException("Short write for ${target.name}: ${temp.length()} != $expectedSize")
         }
         if (target.exists() && !target.delete()) throw IOException("Cannot replace ${target.name}")
         if (!temp.renameTo(target)) throw IOException("Cannot publish ${target.name}")
+        val hash = digest.digest()
+        val alphabet = "0123456789abcdef"
+        val chars = CharArray(hash.size * 2)
+        for (i in hash.indices) {
+            val v = hash[i].toInt() and 0xff
+            chars[i * 2] = alphabet[v ushr 4]
+            chars[i * 2 + 1] = alphabet[v and 0x0f]
+        }
+        return expectedSize to String(chars)
     } finally {
         temp.delete()
     }

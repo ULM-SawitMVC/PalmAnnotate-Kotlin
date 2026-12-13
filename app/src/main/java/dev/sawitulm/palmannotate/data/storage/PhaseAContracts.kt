@@ -103,6 +103,44 @@ object SafDeleteVerifier {
         }
         return SafDeleteResult.Verified
     }
+
+    /**
+     * Batched equivalent of [verify]: inspects every path in one batch, deletes only those that
+     * were present, and freshly re-inspects the deleted subset in a second batch.
+     */
+    fun verifyBatch(
+        paths: List<String>,
+        inspectBatch: (List<String>) -> Map<String, SafPathState>,
+        delete: (String) -> Boolean,
+    ): SafDeleteResult {
+        val before = inspectBatch(paths)
+        val toDelete = ArrayList<String>()
+        for (path in paths) {
+            when (val state = before[path] ?: SafPathState.Inaccessible(IllegalStateException("Unresolved SAF path $path"))) {
+                SafPathState.Absent -> Unit
+                is SafPathState.Inaccessible ->
+                    return SafDeleteResult.Failed("Cannot inspect remote path $path", state.cause)
+                SafPathState.Present -> toDelete.add(path)
+            }
+        }
+        if (toDelete.isEmpty()) return SafDeleteResult.Verified
+        for (path in toDelete) {
+            if (!delete(path)) {
+                return SafDeleteResult.Failed("Cannot delete remote path $path")
+            }
+        }
+        val after = inspectBatch(toDelete)
+        for (path in toDelete) {
+            when (val state = after[path] ?: SafPathState.Inaccessible(IllegalStateException("Unresolved SAF path $path"))) {
+                SafPathState.Absent -> Unit
+                is SafPathState.Inaccessible ->
+                    return SafDeleteResult.Failed("Cannot verify remote deletion of $path", state.cause)
+                SafPathState.Present ->
+                    return SafDeleteResult.Failed("Remote path remains after deletion: $path")
+            }
+        }
+        return SafDeleteResult.Verified
+    }
 }
 
 /** A valid side takes precedence over a stale PREVIEW cursor persisted before its write. */

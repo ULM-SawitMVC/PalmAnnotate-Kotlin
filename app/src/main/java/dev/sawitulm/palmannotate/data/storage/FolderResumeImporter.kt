@@ -147,6 +147,13 @@ class FolderResumeImporter @Inject constructor(
         if (jsonNames.isEmpty()) return@withContext 0
 
         val imageNames = listFilesForResume(safTreeUri, IMAGES_DIR, ".jpg").toHashSet()
+        // Pre-list depth once so resuming non-depth (phone/bunch-weight) trees never probes an
+        // absent file per side against a large depth directory.
+        val depthNames = SafResumeOutcomePolicy.requireListing(
+            saf.listFilesResult(safTreeUri, DEPTH_DIR),
+            DEPTH_DIR,
+            allowMissing = true,
+        ).toHashSet()
 
         val scanned = ArrayList<ScannedTree>()
         var scanFailures = 0
@@ -221,7 +228,7 @@ class FolderResumeImporter @Inject constructor(
                 datasetType = plan.datasetType,
             )
             for (tree in plan.trees) {
-                val ok = ingestTree(safTreeUri, runId, tree, imageNames)
+                val ok = ingestTree(safTreeUri, runId, tree, imageNames, depthNames)
                 if (ok) imported++ else failed++
             }
         }
@@ -576,6 +583,7 @@ class FolderResumeImporter @Inject constructor(
         runId: String,
         tree: ScannedTree,
         imageNames: Set<String>,
+        depthNames: Set<String>,
     ): Boolean {
         val stagingDir = runCatching {
             storage.captureStagingDir(UUID.randomUUID().toString())
@@ -609,6 +617,8 @@ class FolderResumeImporter @Inject constructor(
                 stagingDir,
                 tree.treeName,
                 s.sideIndex,
+                depthNames,
+                knownRgbSha256 = imgUri.getQueryParameter("v"),
             )
             val decision = CaptureIntegrityPolicy.evaluate(
                 storedOrigin = s.captureOrigin,
@@ -726,7 +736,7 @@ class FolderResumeImporter @Inject constructor(
             return null
         }
         runCatching { storage.writeBytes(stagedImage, bytes) }.getOrElse { return null }
-        return storage.versionedImageUri(storage.imageFile(treeName, sideIndex), bytes)
+        return storage.versionedImageUri(storage.imageFile(treeName, sideIndex), actualSha256)
     }
 
     /**
@@ -738,10 +748,15 @@ class FolderResumeImporter @Inject constructor(
         stagingDir: File,
         treeName: String,
         sideIndex: Int,
+        depthNames: Set<String>,
+        knownRgbSha256: String? = null,
     ): RestoredDepth {
         val stem = "${treeName}_${sideIndex + 1}"
-        val raw = readBytesForResume(safTreeUri,"$DEPTH_DIR/$stem.raw")
-        val metadata = readTextForResume(safTreeUri,"$DEPTH_DIR/$stem.json")
+        val rawName = "$stem.raw"
+        val jsonName = "$stem.json"
+        if (rawName !in depthNames && jsonName !in depthNames) return RestoredDepth()
+        val raw = if (rawName in depthNames) readBytesForResume(safTreeUri, "$DEPTH_DIR/$rawName") else null
+        val metadata = if (jsonName in depthNames) readTextForResume(safTreeUri, "$DEPTH_DIR/$jsonName") else null
         if (raw == null && metadata == null) return RestoredDepth()
         if (raw == null || metadata == null) {
             Log.w(TAG, "resume skipped incomplete depth pair for $stem")
@@ -753,7 +768,7 @@ class FolderResumeImporter @Inject constructor(
                 raw.size.toLong(),
                 metadata,
                 actualRawSha256 = DepthArtifactContract.sha256Hex(raw),
-                actualRgbSha256 = if (image.isFile) DepthArtifactContract.sha256Hex(image) else null,
+                actualRgbSha256 = knownRgbSha256 ?: if (image.isFile) DepthArtifactContract.sha256Hex(image) else null,
             )
         }.getOrElse { "checksum failed: ${it.message}" }
         validationError?.let { error ->

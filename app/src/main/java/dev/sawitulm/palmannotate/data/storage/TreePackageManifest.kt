@@ -51,8 +51,13 @@ internal object TreePackageManifest {
             val raw = storage.depthRawFile(treeName, side.sideIndex)
             val depthJson = storage.depthJsonFile(treeName, side.sideIndex)
             val hasAnyDepth = raw.exists() || depthJson.exists()
-            val hasValidDepth = storage.hasValidDepthPair(treeName, side.sideIndex)
-            val hasVerifiedDepthBinding = hasValidDepth && storage.depthMetadataHasContentBindings(treeName, side.sideIndex)
+            val depthPair = if (hasAnyDepth) {
+                storage.inspectDepthPair(treeName, side.sideIndex, knownRgbSha256 = actualRgbSha)
+            } else {
+                null
+            }
+            val hasValidDepth = depthPair != null
+            val hasVerifiedDepthBinding = depthPair?.hasContentBindings == true
             val decision = CaptureIntegrityPolicy.evaluate(
                 storedOrigin = side.captureOrigin,
                 declaredDepthRequired = side.depthRequired,
@@ -77,11 +82,11 @@ internal object TreePackageManifest {
                     put("file", "${treeName}_${side.sideIndex + 1}.txt")
                     put("sha256", labelSha)
                 })
-                if (hasValidDepth) put("depth", JSONObject().apply {
+                if (depthPair != null) put("depth", JSONObject().apply {
                     put("rawFile", raw.name)
-                    put("rawSha256", DepthArtifactContract.sha256Hex(raw))
+                    put("rawSha256", depthPair.rawSha256)
                     put("jsonFile", depthJson.name)
-                    put("jsonSha256", DepthArtifactContract.sha256Hex(depthJson))
+                    put("jsonSha256", depthPair.jsonSha256)
                 })
             })
         }

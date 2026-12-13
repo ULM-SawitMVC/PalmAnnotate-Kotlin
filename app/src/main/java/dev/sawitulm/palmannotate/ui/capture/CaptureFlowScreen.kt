@@ -357,6 +357,7 @@ class CaptureFlowViewModel @Inject constructor(
                 }
                 val colorBytes = Base64.decode(frame.base64, Base64.NO_WRAP)
                 val rawBytes = Base64.decode(depth.base64, Base64.NO_WRAP)
+                val colorSha256 = DepthArtifactContract.sha256Hex(colorBytes)
                 val meta = JSONObject().apply {
                     put("schemaVersion", 2); put("width", depth.width); put("height", depth.height)
                     put("format", depth.format); put("valueScale", depth.valueScale)
@@ -364,7 +365,7 @@ class CaptureFlowViewModel @Inject constructor(
                     put("decodeFormula", "depth_mm = uint16_le * valueScale"); put("invalidValue", 0)
                     put("alignedTo", depth.alignedTo); put("rgbWidth", frame.width); put("rgbHeight", frame.height)
                     put("rawSha256", DepthArtifactContract.sha256Hex(rawBytes))
-                    put("rgbSha256", DepthArtifactContract.sha256Hex(colorBytes))
+                    put("rgbSha256", colorSha256)
                     put("displayFloorMm", depth.displayFloorMm); put("displayCeilingMm", depth.displayCeilingMm)
                     depth.calibrationRawB64?.let { put("calibrationRawB64", it) }
                     depth.calibrationDump?.let { put("calibrationDump", it) }
@@ -394,7 +395,7 @@ class CaptureFlowViewModel @Inject constructor(
                         capturedDepths[capturedSideIndex] = depth
                         capturedImages[capturedSideIndex] = storage.versionedImageUri(
                             storage.captureDraftImageFile(runId, capturedSideIndex),
-                            DepthArtifactContract.sha256Hex(colorBytes),
+                            colorSha256,
                         )
                         capturedSources[capturedSideIndex] = CaptureSource.ORBBEC
                         captureError = null
@@ -1041,6 +1042,8 @@ class CaptureFlowViewModel @Inject constructor(
                             throw IllegalStateException("Side ${index + 1}: captured file has zero dimensions")
                         }
 
+                        val rgbSha256 = DepthArtifactContract.sha256Hex(bytes)
+
                         // Depth sidecar is a single fail-closed artifact. A tree must never be
                         // accepted with only half of the decoder pair or with stale depth from a
                         // previous manual-ID re-shoot.
@@ -1063,7 +1066,7 @@ class CaptureFlowViewModel @Inject constructor(
                                     // Bind all three artifacts. A same-size stale raw/RGB file is
                                     // now detectable even when its filename and dimensions match.
                                     put("rawSha256", DepthArtifactContract.sha256Hex(rawBytes))
-                                    put("rgbSha256", DepthArtifactContract.sha256Hex(bytes))
+                                    put("rgbSha256", rgbSha256)
                                     put("displayFloorMm", depth.displayFloorMm)
                                     put("displayCeilingMm", depth.displayCeilingMm)
                                     // H-03: RGB-D calibration for offline reprojection / alignment
@@ -1095,7 +1098,6 @@ class CaptureFlowViewModel @Inject constructor(
                             }
                         }
 
-                        val rgbSha256 = DepthArtifactContract.sha256Hex(bytes)
                         val origin = when (source) {
                             CaptureSource.ORBBEC -> CaptureOrigin.ORBBEC
                             CaptureSource.PHONE_CAMERA -> CaptureOrigin.PHONE_CAMERA
@@ -1107,7 +1109,7 @@ class CaptureFlowViewModel @Inject constructor(
                                 label = "Side ${index + 1}",
                                 imageUri = storage.versionedImageUri(
                                     storage.imageFile(treeName, index),
-                                    bytes,
+                                    rgbSha256,
                                 ),
                                 labelUri = null,
                                 imageWidth = dims.outWidth,
@@ -1161,15 +1163,17 @@ class CaptureFlowViewModel @Inject constructor(
                         .mapTo(mutableSetOf()) { it.sideIndex },
                     safTreeUri = safTreeUri,
                     videoSource = if (isVideoRun) storage.captureDraftVideoFile(runId) else null,
+                    enqueueInitialMirror = !isVideoRun,
                 )
                 if (isVideoRun) {
                     // No annotation step follows, so create the first revision here. The tree is
                     // already committed; a failure only leaves the mirror pending, and the
-                    // session screen retries it.
+                    // session screen retries it (plus retryMirror kicks the durable r0 row).
                     val finalized = runCatching { repo.finalizeCaptureOnlyTree(treeKey, safTreeUri) }
                         .getOrElse { SaveResult.Failure(it.message ?: "finalize failed", it) }
                     if (finalized !is SaveResult.Success) {
                         Log.w("CaptureFlow", "First revision pending for $treeName: $finalized")
+                        runCatching { repo.retryMirror(treeKey) }
                     }
                     draftVideoReady = false
                 }

@@ -2,6 +2,7 @@ package dev.sawitulm.palmannotate.data.storage
 
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
 import java.security.MessageDigest
 
 /**
@@ -13,22 +14,24 @@ import java.security.MessageDigest
  */
 internal object DepthArtifactContract {
     private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private const val STREAM_BUFFER_BYTES = 64 * 1024
 
     fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
 
-    fun sha256Hex(file: File): String {
+    fun sha256Hex(input: InputStream): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().buffered().use { input ->
-            val buffer = ByteArray(32 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                if (read > 0) digest.update(buffer, 0, read)
-            }
+        val buffer = ByteArray(STREAM_BUFFER_BYTES)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read > 0) digest.update(buffer, 0, read)
         }
         return digest.digest().toHex()
     }
+
+    fun sha256Hex(file: File): String =
+        file.inputStream().use(::sha256Hex)
 
     /**
      * Structural validity is not enough to prove an old raw belongs to an old RGB. Only sidecars
